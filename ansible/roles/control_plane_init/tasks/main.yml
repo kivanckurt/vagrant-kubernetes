@@ -1,0 +1,79 @@
+---
+# `kubeadm init` — runs exactly once in the cluster's lifetime.
+#
+# Everything here is guarded on /etc/kubernetes/admin.conf, which kubeadm
+# creates on a successful init. Re-running the play against a live cluster
+# writes the config file (unchanged) and does nothing else.
+
+- name: Check whether the control plane is already initialised
+  ansible.builtin.stat:
+    path: /etc/kubernetes/admin.conf
+  register: cp_admin_conf
+
+- name: Write kubeadm configuration
+  ansible.builtin.template:
+    src: kubeadm-config.yaml.j2
+    dest: /etc/kubernetes/kubeadm-config.yaml
+    owner: root
+    group: root
+    mode: "0600"
+  # Kept on disk after init because `kubeadm init phase upload-certs` needs it
+  # later — without --config that phase auto-detects the wrong interface, which
+  # is the failure documented in SETUP-STEPS.md section 6.
+
+# Pulling as its own step rather than letting `kubeadm init` do it inline: in an
+# airgapped build the mirror is the most likely thing to be misconfigured, and
+# this fails with a clear "can't pull image X" instead of a preflight timeout
+# buried in init output.
+- name: Pre-pull control-plane images from the mirror
+  ansible.builtin.command:
+    cmd: kubeadm config images pull --config /etc/kubernetes/kubeadm-config.yaml
+  when:
+    - not cp_admin_conf.stat.exists
+    - not ansible_check_mode
+  changed_when: true
+
+- name: Initialise the control plane
+  ansible.builtin.command:
+    cmd: >-
+      kubeadm init
+      --config /etc/kubernetes/kubeadm-config.yaml
+      --upload-certs
+  when:
+    - not cp_admin_conf.stat.exists
+    - not ansible_check_mode
+  register: cp_init
+  changed_when: true
+
+- name: Wait for the API server to become responsive
+  ansible.builtin.command:
+    cmd: kubectl --kubeconfig /etc/kubernetes/admin.conf get --raw /healthz
+  register: cp_healthz
+  until: cp_healthz.rc == 0 and cp_healthz.stdout == 'ok'
+  retries: 30
+  delay: 10
+  changed_when: false
+  when: not ansible_check_mode
+
+# -----------------------------------------------------------------------------
+# kubeconfig for humans
+# -----------------------------------------------------------------------------
+- name: Install admin kubeconfig for local use
+  ansible.builtin.include_role:
+    name: admin_kubeconfig
+
+# -----------------------------------------------------------------------------
+# Copy admin.conf back to the control machine so kubectl works from outside.
+#
+# This replaces the Vagrant synced folder. It holds cluster-admin credentials,
+# so it is written 0600 and the .artifacts directory is gitignored.
+# -----------------------------------------------------------------------------
+- name: Fetch admin kubeconfig to the Ansible control machine
+  ansible.builtin.fetch:
+    src: /etc/kubernetes/admin.conf
+    dest: "{{ kubeconfig_local_path }}"
+    flat: true
+    mode: "0600"
+  when:
+    - fetch_admin_kubeconfig | bool
+    - not ansible_check_mode

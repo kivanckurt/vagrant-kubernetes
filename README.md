@@ -6,6 +6,10 @@ public registries. One command brings up the whole cluster.
 A step-by-step account of how this cluster was actually built (including the
 one failure hit along the way) is in [SETUP-STEPS.md](SETUP-STEPS.md).
 
+For the same flow on **real hardware in an airgapped network**, with all
+artifacts served from an internal Nexus, see [`ansible/`](ansible/) — same
+skeleton, no Vagrant, no Kubespray.
+
 | node    | IP            | role                              |
 |---------|---------------|-----------------------------------|
 | master1 | 192.168.57.11 | control plane (runs kubeadm init) |

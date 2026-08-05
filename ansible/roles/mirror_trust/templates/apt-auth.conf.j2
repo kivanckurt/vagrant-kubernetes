@@ -1,0 +1,5 @@
+# {{ ansible_managed }}
+# apt credentials for the Nexus mirror. Mode 0600, root-owned.
+machine {{ nexus.base_url | regex_replace('^https?://', '') | regex_replace('/.*$', '') }}
+login {{ nexus.username }}
+password {{ nexus.password }}

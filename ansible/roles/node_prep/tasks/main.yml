@@ -1,0 +1,186 @@
+---
+# OS preparation for every node — the work `common.sh` did, made idempotent,
+# plus the things a Vagrant box gave us for free and real hardware does not.
+
+- name: Install base packages
+  ansible.builtin.apt:
+    name: "{{ node_prep_base_packages }}"
+    state: present
+    update_cache: true
+    cache_valid_time: 3600
+  register: node_prep_pkgs
+  retries: 3
+  delay: 5
+  until: node_prep_pkgs is succeeded
+
+# -----------------------------------------------------------------------------
+# Baremetal preflight: kubeadm requires a unique product_uuid per node. Machines
+# imaged from the same golden template — very common in a rack rollout — can
+# share one, and the failure surfaces much later as nodes mysteriously
+# overwriting each other's registration. Cheap to check, miserable to debug.
+# -----------------------------------------------------------------------------
+- name: Read DMI product UUID
+  ansible.builtin.slurp:
+    src: /sys/class/dmi/id/product_uuid
+  register: node_prep_product_uuid
+  failed_when: false
+
+- name: Fail if two nodes share a DMI product UUID
+  vars:
+    _uuids: >-
+      {{ ansible_play_hosts
+         | map('extract', hostvars, ['node_prep_product_uuid', 'content'])
+         | select('defined') | list }}
+  ansible.builtin.assert:
+    that: _uuids | length == _uuids | unique | length
+    fail_msg: >-
+      Two or more nodes report the same /sys/class/dmi/id/product_uuid.
+      kubeadm requires this to be unique. This usually means the machines were
+      cloned from one image; regenerate the UUID in the BIOS/hypervisor before
+      continuing.
+  run_once: true
+  when: _uuids | length > 1
+
+# -----------------------------------------------------------------------------
+# Identity and name resolution
+# -----------------------------------------------------------------------------
+- name: Set hostname to the inventory name
+  ansible.builtin.hostname:
+    name: "{{ inventory_hostname }}"
+  when: manage_hostname | bool
+
+# Generated from the inventory, so adding a node to hosts.yml updates every
+# other node's /etc/hosts on the next run. The bash version hardcoded a
+# two-line heredoc guarded by a grep, which silently never updated again.
+- name: Maintain /etc/hosts entries for all cluster nodes
+  ansible.builtin.blockinfile:
+    path: /etc/hosts
+    marker: "# {mark} ANSIBLE MANAGED — kubernetes cluster nodes"
+    block: |
+      {% for host in groups['k8s_cluster'] | sort %}
+      {{ hostvars[host].node_ip }} {{ host }}
+      {% endfor %}
+    owner: root
+    group: root
+    mode: "0644"
+
+# -----------------------------------------------------------------------------
+# Swap — kubelet refuses to start with it enabled
+# -----------------------------------------------------------------------------
+- name: Disable swap for the running system
+  ansible.builtin.command:
+    cmd: swapoff -a
+  when: ansible_swaptotal_mb | default(0) | int > 0
+  changed_when: true
+
+# Negative lookahead keeps already-commented lines untouched, so re-runs are
+# no-ops instead of stacking '# # # swap'.
+- name: Comment out swap entries in /etc/fstab
+  ansible.builtin.replace:
+    path: /etc/fstab
+    regexp: '^(?!\s*#)(\s*\S+\s+\S+\s+swap\s+.*)$'
+    replace: '#\1'
+
+# -----------------------------------------------------------------------------
+# Kernel modules and sysctls
+# -----------------------------------------------------------------------------
+- name: Persist required kernel modules across reboots
+  ansible.builtin.copy:
+    content: "{{ kube_kernel_modules | join('\n') }}\n"
+    dest: /etc/modules-load.d/kubernetes.conf
+    owner: root
+    group: root
+    mode: "0644"
+
+- name: Read currently loaded kernel modules
+  ansible.builtin.command:
+    cmd: cat /proc/modules
+  register: node_prep_loaded_modules
+  changed_when: false
+  check_mode: false
+
+- name: Load required kernel modules now
+  ansible.builtin.command:
+    cmd: "modprobe {{ item }}"
+  loop: "{{ kube_kernel_modules }}"
+  when: node_prep_loaded_modules.stdout is not search('(^|\n)' ~ item ~ ' ')
+  changed_when: true
+
+- name: Write Kubernetes sysctl settings
+  ansible.builtin.copy:
+    content: |
+      # {{ ansible_managed }}
+      {% for key, value in kube_sysctls.items() %}
+      {{ key }} = {{ value }}
+      {% endfor %}
+    dest: /etc/sysctl.d/99-kubernetes.conf
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Reload sysctl
+
+# The modules above must be loaded before bridge-nf-call-iptables exists as a
+# sysctl key, so apply immediately rather than at end-of-play.
+- name: Apply sysctl settings now
+  ansible.builtin.meta: flush_handlers
+
+# -----------------------------------------------------------------------------
+# Time sync — etcd will not tolerate clock skew between members
+# -----------------------------------------------------------------------------
+- name: Configure time synchronisation
+  when: manage_time_sync | bool
+  block:
+    - name: Install chrony
+      ansible.builtin.apt:
+        name: chrony
+        state: present
+
+    - name: Configure chrony to use internal time sources
+      ansible.builtin.copy:
+        content: |
+          # {{ ansible_managed }}
+          {% for server in ntp_servers %}
+          server {{ server }} iburst
+          {% endfor %}
+          driftfile /var/lib/chrony/chrony.drift
+          makestep 1.0 3
+          rtcsync
+        dest: /etc/chrony/chrony.conf
+        owner: root
+        group: root
+        mode: "0644"
+      notify: Restart chrony
+      when: ntp_servers | default([]) | length > 0
+
+    - name: Enable and start chrony
+      ansible.builtin.systemd:
+        name: chrony
+        enabled: true
+        state: started
+
+# -----------------------------------------------------------------------------
+# Host firewall — absent on the Vagrant host-only network, usually present here
+# -----------------------------------------------------------------------------
+- name: Open Kubernetes ports in ufw
+  when: manage_firewall | bool
+  block:
+    - name: Check whether ufw is installed and active
+      ansible.builtin.command:
+        cmd: ufw status
+      register: node_prep_ufw
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
+    - name: Allow required ports
+      ansible.builtin.command:
+        cmd: "ufw allow {{ item }}"
+      loop: >-
+        {{ firewall_ports_common +
+           (firewall_ports_control_plane if inventory_hostname in groups['control_plane']
+            else firewall_ports_worker) }}
+      when:
+        - node_prep_ufw.rc == 0
+        - "'Status: active' in node_prep_ufw.stdout"
+        - item.split('/')[0] not in node_prep_ufw.stdout
+      changed_when: true

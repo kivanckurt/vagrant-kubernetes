@@ -1,0 +1,47 @@
+---
+# Join a worker. Guarded on /etc/kubernetes/kubelet.conf.
+
+- name: Check whether this worker has already joined
+  ansible.builtin.stat:
+    path: /etc/kubernetes/kubelet.conf
+  register: wj_kubelet_conf
+
+- name: Join the cluster as a worker
+  ansible.builtin.command:
+    cmd: >-
+      {{ kubeadm_join_command }}
+      --node-name {{ inventory_hostname }}
+      --cri-socket unix:///run/containerd/containerd.sock
+  when:
+    - not wj_kubelet_conf.stat.exists
+    - not ansible_check_mode
+  changed_when: true
+  no_log: true      # the join command embeds the bootstrap token
+
+# kubectl runs on the bootstrap control plane rather than here: workers have no
+# admin credentials, and the bash version worked around that by reading
+# admin.conf out of the shared folder — i.e. by putting cluster-admin
+# credentials on every worker. Delegating avoids that entirely.
+- name: Read current node labels
+  ansible.builtin.command:
+    cmd: >-
+      kubectl --kubeconfig /etc/kubernetes/admin.conf
+      get node {{ inventory_hostname }}
+      -o jsonpath={.metadata.labels.node-role\.kubernetes\.io/worker}
+  delegate_to: "{{ kube_bootstrap_host }}"
+  register: wj_existing_label
+  changed_when: false
+  failed_when: false
+  when: not ansible_check_mode
+
+- name: Label the node as a worker
+  ansible.builtin.command:
+    cmd: >-
+      kubectl --kubeconfig /etc/kubernetes/admin.conf
+      label node {{ inventory_hostname }}
+      node-role.kubernetes.io/worker= --overwrite
+  delegate_to: "{{ kube_bootstrap_host }}"
+  when:
+    - not ansible_check_mode
+    - wj_existing_label.rc | default(1) != 0 or wj_existing_label.stdout | default('') | length == 0
+  changed_when: true

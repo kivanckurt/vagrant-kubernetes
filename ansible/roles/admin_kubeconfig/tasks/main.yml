@@ -1,0 +1,34 @@
+---
+# Place admin.conf where humans can use it, on any control-plane node.
+# Shared by control_plane_init and control_plane_join.
+
+- name: Build the list of users receiving a kubeconfig
+  ansible.builtin.set_fact:
+    _kubeconfig_targets: >-
+      {{ [{'user': 'root', 'home': '/root'}] +
+         ([{'user': ansible_user, 'home': '/home/' ~ ansible_user}]
+          if (ansible_user is defined and ansible_user != 'root') else []) }}
+
+- name: Ensure .kube directories exist
+  ansible.builtin.file:
+    path: "{{ item.home }}/.kube"
+    state: directory
+    owner: "{{ item.user }}"
+    group: "{{ item.user }}"
+    mode: "0700"
+  loop: "{{ _kubeconfig_targets }}"
+  loop_control:
+    label: "{{ item.user }}"
+
+- name: Install admin kubeconfig
+  ansible.builtin.copy:
+    src: /etc/kubernetes/admin.conf
+    dest: "{{ item.home }}/.kube/config"
+    remote_src: true
+    owner: "{{ item.user }}"
+    group: "{{ item.user }}"
+    mode: "0600"
+  loop: "{{ _kubeconfig_targets }}"
+  loop_control:
+    label: "{{ item.user }}"
+  when: not ansible_check_mode

@@ -1,0 +1,27 @@
+---
+# Join an additional control plane. Guarded on /etc/kubernetes/kubelet.conf,
+# which kubeadm creates on a successful join.
+
+- name: Check whether this control plane has already joined
+  ansible.builtin.stat:
+    path: /etc/kubernetes/kubelet.conf
+  register: cpj_kubelet_conf
+
+- name: Join the cluster as a control plane
+  ansible.builtin.command:
+    cmd: >-
+      {{ kubeadm_join_command }}
+      --control-plane
+      --certificate-key {{ kubeadm_certificate_key }}
+      --apiserver-advertise-address {{ node_ip }}
+      --node-name {{ inventory_hostname }}
+      --cri-socket unix:///run/containerd/containerd.sock
+  when:
+    - not cpj_kubelet_conf.stat.exists
+    - not ansible_check_mode
+  changed_when: true
+  no_log: true      # the join command embeds the token and certificate key
+
+- name: Install admin kubeconfig for local use
+  ansible.builtin.include_role:
+    name: admin_kubeconfig

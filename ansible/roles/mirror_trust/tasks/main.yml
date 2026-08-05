@@ -1,0 +1,85 @@
+---
+# Trust the internal CA and point apt at the Nexus mirrors.
+#
+# Order matters: the CA must be installed BEFORE sources.list is rewritten,
+# otherwise the first `apt update` against an https Nexus fails with a
+# certificate error and the play dies before it can fix itself.
+
+# -----------------------------------------------------------------------------
+# Internal CA
+# -----------------------------------------------------------------------------
+- name: Install internal CA certificate
+  when: nexus.ca_cert_src | default('') | length > 0
+  block:
+    - name: Ensure local CA directory exists
+      ansible.builtin.file:
+        path: /usr/local/share/ca-certificates
+        state: directory
+        mode: "0755"
+
+    - name: Copy internal CA certificate into the system trust store
+      ansible.builtin.copy:
+        src: "{{ nexus.ca_cert_src }}"
+        dest: /usr/local/share/ca-certificates/internal-nexus-ca.crt
+        owner: root
+        group: root
+        mode: "0644"
+      notify: Update CA trust store
+
+    # containerd reads the system bundle, but only at start. Anything that
+    # changes trust has to bounce it or image pulls keep failing.
+    - name: Flush CA trust changes before they are needed
+      ansible.builtin.meta: flush_handlers
+
+# -----------------------------------------------------------------------------
+# Nexus credentials for apt (optional)
+# -----------------------------------------------------------------------------
+- name: Configure apt credentials for Nexus
+  ansible.builtin.template:
+    src: apt-auth.conf.j2
+    dest: /etc/apt/auth.conf.d/90-nexus.conf
+    owner: root
+    group: root
+    mode: "0600"        # contains a password
+  when:
+    - nexus.username | default('') | length > 0
+    - nexus.password | default('') | length > 0
+  no_log: true
+
+# -----------------------------------------------------------------------------
+# OS package mirror
+# -----------------------------------------------------------------------------
+- name: Point the OS package repositories at Nexus
+  when:
+    - nexus.apt.manage_os_repos | default(false)
+    - nexus.apt.os_url | default('') | length > 0
+  block:
+    # Ubuntu 24.04+ ships its repos in deb822 format at
+    # /etc/apt/sources.list.d/ubuntu.sources. Leaving it in place would keep
+    # the nodes talking to archive.ubuntu.com, which does not resolve in an
+    # airgapped network — every apt run would stall on DNS/connect timeouts.
+    - name: Detect distro-shipped deb822 sources
+      ansible.builtin.stat:
+        path: /etc/apt/sources.list.d/ubuntu.sources
+      register: mirror_trust_deb822
+
+    - name: Disable distro-shipped deb822 sources
+      ansible.builtin.command:
+        cmd: mv /etc/apt/sources.list.d/ubuntu.sources /etc/apt/sources.list.d/ubuntu.sources.disabled-by-ansible
+        creates: /etc/apt/sources.list.d/ubuntu.sources.disabled-by-ansible
+      when: mirror_trust_deb822.stat.exists
+
+    - name: Write Nexus-backed sources.list
+      ansible.builtin.template:
+        src: sources.list.j2
+        dest: /etc/apt/sources.list
+        owner: root
+        group: root
+        mode: "0644"
+        backup: true
+      register: mirror_trust_sources
+
+- name: Refresh apt cache after mirror change
+  ansible.builtin.apt:
+    update_cache: true
+  when: mirror_trust_sources is defined and mirror_trust_sources.changed

@@ -1,0 +1,6 @@
+---
+- name: Update CA trust store
+  ansible.builtin.command:
+    cmd: update-ca-certificates
+  register: mirror_trust_ca_update
+  changed_when: "'0 added' not in (mirror_trust_ca_update.stdout | default(''))"

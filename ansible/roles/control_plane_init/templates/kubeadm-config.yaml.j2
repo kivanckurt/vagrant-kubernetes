@@ -1,0 +1,51 @@
+## {{ ansible_managed }}
+apiVersion: kubeadm.k8s.io/v1beta4
+kind: InitConfiguration
+localAPIEndpoint:
+  advertiseAddress: {{ node_ip }}
+  bindPort: {{ control_plane_port }}
+nodeRegistration:
+  name: {{ inventory_hostname }}
+  criSocket: unix:///run/containerd/containerd.sock
+---
+apiVersion: kubeadm.k8s.io/v1beta4
+kind: ClusterConfiguration
+{% if kube_version | default('') | length > 0 %}
+## Pinned explicitly: with no version set, kubeadm queries dl.k8s.io to resolve
+## "stable", which cannot succeed in an airgapped network.
+kubernetesVersion: {{ kube_version }}
+{% endif %}
+controlPlaneEndpoint: "{{ control_plane_endpoint }}:{{ control_plane_port }}"
+
+## Where control-plane images come from. Left at the upstream name because
+## containerd redirects it to Nexus via /etc/containerd/certs.d. Point it at a
+## Nexus path directly only if you push retagged images to a HOSTED repo
+## instead of proxying.
+imageRepository: {{ kubeadm_image_repository }}
+
+networking:
+  podSubnet: "{{ pod_subnet }}"
+  serviceSubnet: "{{ service_subnet }}"
+
+apiServer:
+  certSANs:
+    - "{{ control_plane_endpoint }}"
+{% for san in apiserver_cert_extra_sans | default([]) %}
+    - "{{ san }}"
+{% endfor %}
+{% for host in groups['control_plane'] %}
+    - "{{ hostvars[host].node_ip }}"
+    - "{{ host }}"
+{% endfor %}
+
+controllerManager:
+  extraArgs:
+    ## Size of the pod CIDR block handed to each node, carved out of podSubnet.
+    - name: node-cidr-mask-size
+      value: "{{ node_cidr_mask_size }}"
+---
+## Kubelet defaults applied cluster-wide.
+apiVersion: kubelet.config.k8s.io/v1beta1
+kind: KubeletConfiguration
+## Must match containerd's SystemdCgroup = true.
+cgroupDriver: systemd

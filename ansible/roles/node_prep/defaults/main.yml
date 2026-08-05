@@ -1,0 +1,40 @@
+---
+# Kernel modules kubeadm's preflight expects.
+kube_kernel_modules:
+  - overlay
+  - br_netfilter
+
+# Sysctls required for pod networking to route and be filtered.
+kube_sysctls:
+  net.bridge.bridge-nf-call-iptables: "1"
+  net.bridge.bridge-nf-call-ip6tables: "1"
+  net.ipv4.ip_forward: "1"
+
+# Set each machine's hostname to its inventory name. The Vagrantfile did this
+# (`node.vm.hostname`), and kubeadm uses the hostname as the Kubernetes node
+# name — so without it, pre-existing machines join under whatever arbitrary
+# names they already carry. Set to false if hostnames are managed elsewhere.
+manage_hostname: true
+
+# Packages every node needs regardless of role.
+node_prep_base_packages:
+  - apt-transport-https
+  - ca-certificates
+  - curl
+  - gpg
+
+manage_time_sync: true
+manage_firewall: true
+
+# Ports that must be reachable. Split by role — workers do not run etcd.
+firewall_ports_control_plane:
+  - "6443/tcp"        # kube-apiserver
+  - "2379:2380/tcp"   # etcd client + peer
+  - "10250/tcp"       # kubelet API
+  - "10257/tcp"       # kube-controller-manager
+  - "10259/tcp"       # kube-scheduler
+firewall_ports_worker:
+  - "10250/tcp"           # kubelet API
+  - "30000:32767/tcp"     # NodePort range
+firewall_ports_common:
+  - "8472/udp"        # flannel VXLAN

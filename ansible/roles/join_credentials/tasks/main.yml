@@ -1,0 +1,71 @@
+---
+# Mint join credentials on the bootstrap control plane and hand them to the
+# hosts in the current play.
+#
+# This is the piece that has no Vagrant equivalent. The bash flow wrote the
+# join command, the certificate key and admin.conf into a shared folder and
+# left them there — the README had to remind you to delete it afterwards. Here
+# they exist only as Ansible variables for the duration of the run, and never
+# touch any disk.
+#
+# Both credentials are short-lived, which is why they are generated per run
+# rather than stored: the bootstrap token expires after 24h and the certificate
+# key after just 2h. Regenerating on demand removes the "why did master3 fail
+# to join" class of problem entirely.
+
+- name: Check whether this node has already joined the cluster
+  ansible.builtin.stat:
+    path: /etc/kubernetes/kubelet.conf
+  register: join_kubelet_conf
+
+# Nothing is minted if every host in the play is already a member — so a
+# converged cluster produces no new tokens at all.
+- name: Determine whether any node in this play still needs to join
+  ansible.builtin.set_fact:
+    join_pending: >-
+      {{ ansible_play_hosts
+         | map('extract', hostvars, ['join_kubelet_conf', 'stat', 'exists'])
+         | select('equalto', false) | list | length > 0 }}
+  run_once: true
+
+- name: Report that no join credentials are needed
+  ansible.builtin.debug:
+    msg: "All nodes in this play have already joined — skipping token creation."
+  run_once: true
+  when: not (join_pending | bool)
+
+- name: Create a bootstrap token and build the join command
+  ansible.builtin.command:
+    cmd: kubeadm token create --print-join-command
+  delegate_to: "{{ kube_bootstrap_host }}"
+  run_once: true
+  when: join_pending | bool
+  register: join_command_raw
+  changed_when: true
+
+# --config is mandatory here. Without it kubeadm re-detects the API endpoint
+# from the host's default route and uploads certs for an address the API server
+# certificate does not cover — the exact failure recorded in SETUP-STEPS.md
+# section 6, which cost the original build a run.
+- name: Upload control-plane certificates and get the decryption key
+  ansible.builtin.command:
+    cmd: >-
+      kubeadm init phase upload-certs --upload-certs
+      --config /etc/kubernetes/kubeadm-config.yaml
+  delegate_to: "{{ kube_bootstrap_host }}"
+  run_once: true
+  when:
+    - join_pending | bool
+    - join_credentials_need_cert_key | bool
+  register: join_cert_key_raw
+  changed_when: true
+  no_log: true      # the certificate key unlocks the cluster CA
+
+- name: Publish join credentials to the hosts in this play
+  ansible.builtin.set_fact:
+    kubeadm_join_command: "{{ join_command_raw.stdout | trim }}"
+    kubeadm_certificate_key: >-
+      {{ (join_cert_key_raw.stdout_lines | last | trim)
+         if (join_credentials_need_cert_key | bool) else '' }}
+  when: join_pending | bool
+  no_log: true

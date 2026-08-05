@@ -1,0 +1,10 @@
+---
+# VXLAN is the portable default. host-gw is faster but requires every node to
+# be on the same L2 segment — plausible in one rack, wrong across a routed
+# datacentre fabric.
+flannel_backend: vxlan
+
+# Use a curated manifest from the Nexus raw repo instead of the bundled
+# template. Leave empty to render the template (recommended: nothing is
+# fetched at apply time).
+flannel_manifest_url: ""

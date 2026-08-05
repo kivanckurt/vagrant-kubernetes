@@ -1,0 +1,4 @@
+---
+# Set true by the control-plane play: control planes additionally need the
+# certificate key that decrypts the uploaded cluster CA. Workers do not.
+join_credentials_need_cert_key: false

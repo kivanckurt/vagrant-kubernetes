@@ -1,0 +1,164 @@
+---
+# kubeadm / kubelet / kubectl from the Nexus apt proxy of pkgs.k8s.io.
+
+- name: Ensure apt keyring directory exists
+  ansible.builtin.file:
+    path: /etc/apt/keyrings
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+# The signing key can come from a file shipped with this repo (fully offline)
+# or be fetched from Nexus. The file wins when both are set.
+#
+# Note the key is stored ASCII-armored as .asc and referenced directly by
+# `signed-by`. apt has understood armored keyring files since 2.4 (Ubuntu
+# 22.04), so the `gpg --dearmor` step the bash script needed is gone — one
+# fewer non-idempotent command.
+- name: Install Kubernetes apt signing key from a local file
+  ansible.builtin.copy:
+    src: "{{ nexus.apt.kubernetes_key_src }}"
+    dest: /etc/apt/keyrings/kubernetes-apt-keyring.asc
+    owner: root
+    group: root
+    mode: "0644"
+  when: nexus.apt.kubernetes_key_src | default('') | length > 0
+  register: kube_key_file
+
+- name: Fetch Kubernetes apt signing key from Nexus
+  ansible.builtin.get_url:
+    url: "{{ nexus.apt.kubernetes_key_url }}"
+    dest: /etc/apt/keyrings/kubernetes-apt-keyring.asc
+    owner: root
+    group: root
+    mode: "0644"
+    url_username: "{{ nexus.username | default(omit, true) }}"
+    url_password: "{{ nexus.password | default(omit, true) }}"
+    force: false
+  when:
+    - nexus.apt.kubernetes_key_src | default('') | length == 0
+    - nexus.apt.kubernetes_key_url | default('') | length > 0
+  register: kube_key_url
+  retries: 3
+  delay: 5
+  until: kube_key_url is succeeded
+
+- name: Configure the Kubernetes apt repository
+  ansible.builtin.copy:
+    content: |
+      # {{ ansible_managed }}
+      # Nexus proxy of https://pkgs.k8s.io/core:/stable:/{{ kube_repo_minor }}/deb/
+      deb [signed-by=/etc/apt/keyrings/kubernetes-apt-keyring.asc] {{ nexus.apt.kubernetes_url }} /
+    dest: /etc/apt/sources.list.d/kubernetes.list
+    owner: root
+    group: root
+    mode: "0644"
+  register: kube_repo
+
+- name: Refresh apt cache after repository change
+  ansible.builtin.apt:
+    update_cache: true
+  when: kube_repo.changed or (kube_key_file.changed | default(false)) or (kube_key_url.changed | default(false))
+
+# -----------------------------------------------------------------------------
+# Packages
+#
+# `apt-mark hold` is applied AFTER install. Without it an unrelated
+# `apt upgrade` months later silently moves one node to a newer minor version
+# and the cluster ends up skewed.
+# -----------------------------------------------------------------------------
+- name: Install kubeadm, kubelet and kubectl
+  ansible.builtin.apt:
+    name: >-
+      {{ ['kubelet', 'kubeadm', 'kubectl']
+         | map('regex_replace', '$', '=' ~ kube_package_version if kube_package_version | length > 0 else '')
+         | list }}
+    state: present
+    allow_change_held_packages: true
+    update_cache: true
+    cache_valid_time: 3600
+  register: kube_pkgs
+  retries: 3
+  delay: 5
+  until: kube_pkgs is succeeded
+
+# Deliberately NOT pinned to kube_package_version: cri-tools ships its own
+# version series in the same repo (e.g. 1.34.0-1.1 alongside kubelet
+# 1.34.1-1.1), so reusing the kubelet version here resolves to a package that
+# does not exist and fails the whole run.
+- name: Install crictl
+  ansible.builtin.apt:
+    name: cri-tools
+    state: present
+  register: kube_critools
+  retries: 3
+  delay: 5
+  until: kube_critools is succeeded
+  failed_when: false      # debugging convenience only; never block a build on it
+
+- name: Hold Kubernetes packages at the installed version
+  ansible.builtin.dpkg_selections:
+    name: "{{ item }}"
+    selection: hold
+  loop:
+    - kubelet
+    - kubeadm
+    - kubectl
+
+# -----------------------------------------------------------------------------
+# kubelet node IP
+#
+# The Vagrant lab needed this because every VM shared the NAT address
+# 10.0.2.15. On baremetal the reason is different but no weaker: servers
+# routinely have a bond, a storage NIC, and a management NIC, and kubelet
+# picks by default route. Pinning it makes node identity explicit.
+# -----------------------------------------------------------------------------
+- name: Pin kubelet to this node's cluster address
+  ansible.builtin.copy:
+    content: |
+      # {{ ansible_managed }}
+      KUBELET_EXTRA_ARGS=--node-ip={{ node_ip }}
+    dest: /etc/default/kubelet
+    owner: root
+    group: root
+    mode: "0644"
+  register: kubelet_defaults
+
+- name: Enable kubelet
+  ansible.builtin.systemd:
+    name: kubelet
+    enabled: true
+    daemon_reload: true
+
+# Restart only where kubelet is already serving a joined node. On a node that
+# has not joined yet kubelet has no config and would simply crash-loop, so
+# leave it for `kubeadm join` to start.
+- name: Check whether this node has already joined
+  ansible.builtin.stat:
+    path: /etc/kubernetes/kubelet.conf
+  register: kube_kubelet_conf
+
+- name: Restart kubelet to pick up the new node IP
+  ansible.builtin.systemd:
+    name: kubelet
+    state: restarted
+  when:
+    - kubelet_defaults.changed
+    - kube_kubelet_conf.stat.exists
+
+# -----------------------------------------------------------------------------
+# crictl — points at containerd so `crictl images` / `crictl pull` work for
+# debugging mirror problems, which is most of what goes wrong in an airgap.
+# -----------------------------------------------------------------------------
+- name: Configure crictl
+  ansible.builtin.copy:
+    content: |
+      # {{ ansible_managed }}
+      runtime-endpoint: unix:///run/containerd/containerd.sock
+      image-endpoint: unix:///run/containerd/containerd.sock
+      timeout: 10
+    dest: /etc/crictl.yaml
+    owner: root
+    group: root
+    mode: "0644"

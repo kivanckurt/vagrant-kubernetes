@@ -1,0 +1,10 @@
+# {{ ansible_managed }}
+# OS packages served from the internal Nexus mirror. No public archive is
+# referenced — this file is what makes `apt` work in an airgapped network.
+{% set codename = ansible_distribution_release %}
+{% set comp = nexus.apt.os_components %}
+{% set sec = nexus.apt.os_security_url | default(nexus.apt.os_url, true) %}
+
+deb {{ nexus.apt.os_url }} {{ codename }} {{ comp }}
+deb {{ nexus.apt.os_url }} {{ codename }}-updates {{ comp }}
+deb {{ sec }} {{ codename }}-security {{ comp }}

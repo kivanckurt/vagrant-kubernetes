@@ -1,0 +1,63 @@
+---
+# Install flannel on the bootstrap control plane.
+#
+# Idempotency comes from `kubectl apply` itself: it reports "unchanged" for
+# resources already in the desired state, and that output is what decides
+# whether Ansible reports a change. Re-running against a healthy cluster is a
+# no-op.
+
+- name: Ensure the manifest directory exists
+  ansible.builtin.file:
+    path: /etc/kubernetes/addons
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Render the flannel manifest
+  ansible.builtin.template:
+    src: kube-flannel.yml.j2
+    dest: /etc/kubernetes/addons/kube-flannel.yml
+    owner: root
+    group: root
+    mode: "0644"
+  when: flannel_manifest_url | length == 0
+
+- name: Fetch a curated flannel manifest from Nexus
+  ansible.builtin.get_url:
+    url: "{{ flannel_manifest_url }}"
+    dest: /etc/kubernetes/addons/kube-flannel.yml
+    owner: root
+    group: root
+    mode: "0644"
+    url_username: "{{ nexus.username | default(omit, true) }}"
+    url_password: "{{ nexus.password | default(omit, true) }}"
+  when: flannel_manifest_url | length > 0
+  retries: 3
+  delay: 5
+
+- name: Apply the flannel manifest
+  ansible.builtin.command:
+    cmd: >-
+      kubectl --kubeconfig /etc/kubernetes/admin.conf
+      apply -f /etc/kubernetes/addons/kube-flannel.yml
+  register: cni_apply
+  changed_when: >-
+    'created' in cni_apply.stdout or 'configured' in cni_apply.stdout
+  when: not ansible_check_mode
+
+- name: Wait for the flannel DaemonSet to become ready on every node
+  ansible.builtin.command:
+    cmd: >-
+      kubectl --kubeconfig /etc/kubernetes/admin.conf
+      -n kube-flannel get daemonset kube-flannel-ds
+      -o jsonpath={.status.numberReady}/{.status.desiredNumberScheduled}
+  register: cni_ready
+  changed_when: false
+  until: >-
+    cni_ready.rc == 0 and
+    cni_ready.stdout.split('/') | unique | length == 1 and
+    not cni_ready.stdout.startswith('0/')
+  retries: 30
+  delay: 10
+  when: not ansible_check_mode

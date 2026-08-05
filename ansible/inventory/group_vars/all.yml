@@ -1,0 +1,188 @@
+# =============================================================================
+# Cluster-wide settings. Everything the old bash scripts hardcoded lives here.
+# =============================================================================
+
+# ---- topology ---------------------------------------------------------------
+# The node that runs `kubeadm init` and mints join credentials for everyone
+# else. Derived from the inventory, so reordering the control_plane group
+# changes it — which you should not do after the cluster exists.
+kube_bootstrap_host: "{{ groups['control_plane'][0] }}"
+
+# ---- Kubernetes version -----------------------------------------------------
+# The apt repo track (pkgs.k8s.io is published per MINOR version).
+kube_repo_minor: "v1.34"
+
+# Exact package version to install and hold. Pinning matters far more on
+# baremetal than in a disposable VM: an unpinned `apt install kubeadm` months
+# apart gives you a cluster with mismatched control planes.
+# Find valid values with: apt-cache madison kubeadm
+# Set to "" to take the newest in the repo (NOT recommended outside a lab).
+kube_package_version: "1.34.1-1.1"
+
+# Passed to kubeadm as `kubernetesVersion`. Must match the package above.
+# Set to "" to let kubeadm decide (it will try to reach the internet — bad in
+# an airgapped build, so keep this pinned).
+kube_version: "v1.34.1"
+
+# ---- networking -------------------------------------------------------------
+# Pod network. The Vagrant lab used a /24 because the exercise demanded it,
+# which capped the cluster at 4 nodes. On baremetal use something that leaves
+# room to grow — this is fixed at `kubeadm init` and cannot be changed later
+# without rebuilding the cluster.
+pod_subnet: "10.244.0.0/16"
+
+# Per-node pod block size carved out of pod_subnet.
+#   /24 out of a /16 => 256 nodes x 254 pods.
+node_cidr_mask_size: 24
+
+# Service (ClusterIP) network. Must not overlap pod_subnet or any node network.
+service_subnet: "10.96.0.0/12"
+
+# The address every kubelet and kubeconfig points at for the API server.
+#
+# IMPORTANT: on baremetal this should be a VIP (kube-vip/keepalived) or a DNS
+# name in front of all control planes — NOT a single node's IP. If you point it
+# at master1 and master1 dies, the cluster is unreachable even with three
+# control planes running. This is baked in at init time and is painful to
+# change afterwards, so decide now.
+control_plane_endpoint: "k8s-api.internal.example.com"
+control_plane_port: 6443
+
+# Extra names/IPs to put in the API server certificate. The endpoint above is
+# added automatically; add any other name clients might use.
+apiserver_cert_extra_sans: []
+#  - k8s-api.internal.example.com
+#  - 10.20.30.10
+
+# Network interface flannel sends VXLAN over. Leave empty to have it derived
+# per-host from `node_ip` (recommended — baremetal boxes rarely name NICs
+# identically).
+flannel_iface: ""
+
+# =============================================================================
+# AIRGAP / NEXUS MIRROR CONFIGURATION
+# =============================================================================
+# Nothing in this tree reaches the public internet when `airgapped: true`.
+# Every artifact class has its own mirror setting because Nexus serves them
+# from different repository types:
+#
+#   OS + Kubernetes packages -> apt proxy repos      (.deb)
+#   container images         -> docker proxy repos   (registry API)
+#   manifests / key files    -> raw hosted repo      (plain HTTP GET)
+#
+# Set the ones you use; leave the rest empty and they are skipped.
+# =============================================================================
+
+airgapped: true
+
+nexus:
+  # Base URL of the Nexus instance. Used only to build defaults below; every
+  # individual URL can be overridden outright.
+  base_url: "https://nexus.internal.example.com"
+
+  # ---- credentials --------------------------------------------------------
+  # Leave empty for anonymous pull/read (the usual setup for internal proxies).
+  # If you set these, put them in Ansible Vault — NOT in this file.
+  username: ""
+  password: ""
+
+  # ---- internal CA --------------------------------------------------------
+  # Airgapped Nexus almost always presents a certificate from a private CA.
+  # Without trusting it, apt (https), containerd, and curl all fail with
+  # opaque TLS errors. Point this at a PEM file on the ANSIBLE CONTROL machine;
+  # it is copied to every node and registered with the system trust store.
+  # Leave empty if Nexus uses a publicly trusted cert or plain HTTP.
+  ca_cert_src: ""
+  # e.g. ca_cert_src: "files/internal-root-ca.crt"
+
+  # ---- apt (.deb packages) ------------------------------------------------
+  apt:
+    # Replace the distro's sources.list with Nexus proxies. Turn this OFF if
+    # the machines already have a working internal apt mirror configured by
+    # your provisioning/imaging process.
+    manage_os_repos: true
+
+    # Nexus apt proxy of archive.ubuntu.com
+    os_url: "https://nexus.internal.example.com/repository/apt-ubuntu"
+    # Nexus apt proxy of security.ubuntu.com (often the same proxy; set equal
+    # to os_url if you only run one)
+    os_security_url: "https://nexus.internal.example.com/repository/apt-ubuntu-security"
+    os_components: "main restricted universe multiverse"
+
+    # Nexus apt proxy of https://pkgs.k8s.io/core:/stable:/<minor>/deb/
+    # NOTE: pkgs.k8s.io publishes a SEPARATE repo per minor version, so this
+    # URL contains the version. Create one Nexus proxy per minor you support.
+    kubernetes_url: "https://nexus.internal.example.com/repository/apt-kubernetes-v1.34"
+
+    # Signing key for the Kubernetes repo. Two ways to supply it:
+    #   1. key_url  — fetched over HTTP from Nexus raw (or the apt proxy, which
+    #                 passes Release.key through)
+    #   2. key_src  — a file on the Ansible control machine (fully offline)
+    # key_src wins if both are set.
+    kubernetes_key_url: "https://nexus.internal.example.com/repository/apt-kubernetes-v1.34/Release.key"
+    kubernetes_key_src: ""
+    # e.g. kubernetes_key_src: "files/kubernetes-apt-keyring.asc"
+
+  # ---- container images ---------------------------------------------------
+  # Configured as containerd registry MIRRORS rather than by rewriting image
+  # names. Advantage: manifests keep their original image references, so
+  # upstream YAML applies unmodified and nothing breaks if you later restore
+  # internet access.
+  #
+  # `endpoint` is where Nexus serves the docker proxy repo. Nexus exposes these
+  # two ways and they need different settings:
+  #
+  #   a) dedicated port  (repository connector)  -> https://nexus:8082
+  #      override_path: false
+  #   b) repository path (single-port routing)   -> https://nexus/repository/docker-k8s
+  #      override_path: true      <- REQUIRED, else containerd appends the
+  #                                  image path wrongly and every pull 404s
+  registry_mirrors:
+    - upstream: "registry.k8s.io"      # control-plane images, pause
+      endpoint: "https://nexus.internal.example.com/repository/docker-registry-k8s"
+      override_path: true
+    - upstream: "ghcr.io"             # flannel
+      endpoint: "https://nexus.internal.example.com/repository/docker-ghcr"
+      override_path: true
+    - upstream: "docker.io"           # anything else you deploy later
+      endpoint: "https://nexus.internal.example.com/repository/docker-hub"
+      override_path: true
+
+  # ---- raw files (manifests) ----------------------------------------------
+  raw_url: "https://nexus.internal.example.com/repository/raw-hosted"
+
+# -----------------------------------------------------------------------------
+# Image references. With registry_mirrors configured these stay as upstream
+# names and containerd redirects transparently.
+#
+# If your Nexus is a HOSTED (not proxy) repo where you pushed retagged images,
+# set kubeadm_image_repository and the flannel images to the Nexus paths
+# instead, and you can leave registry_mirrors empty.
+# -----------------------------------------------------------------------------
+kubeadm_image_repository: "registry.k8s.io"
+pause_image: "registry.k8s.io/pause:3.10"
+
+flannel_image: "ghcr.io/flannel-io/flannel:v0.27.4"
+flannel_cni_plugin_image: "ghcr.io/flannel-io/flannel-cni-plugin:v1.8.0-flannel1"
+
+# -----------------------------------------------------------------------------
+# Where the control machine keeps a copy of admin.conf after bootstrap, so you
+# can run kubectl from outside the cluster. Contains cluster-admin credentials —
+# it is written 0600 and should never be committed.
+# -----------------------------------------------------------------------------
+kubeconfig_local_path: "./.artifacts/admin.conf"
+fetch_admin_kubeconfig: true
+
+# -----------------------------------------------------------------------------
+# Baremetal extras the Vagrant lab got for free.
+# -----------------------------------------------------------------------------
+# Time sync. etcd is intolerant of clock skew between members; Vagrant boxes
+# came synced, real hardware often does not.
+manage_time_sync: true
+ntp_servers:
+  - ntp1.internal.example.com
+  - ntp2.internal.example.com
+
+# Open the required ports if a host firewall is active. The Vagrant host-only
+# network had no firewall; real machines usually do.
+manage_firewall: true

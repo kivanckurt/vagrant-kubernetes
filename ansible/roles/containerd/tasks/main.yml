@@ -1,0 +1,176 @@
+---
+# Container runtime, configured to pull every image through Nexus.
+#
+# Images are redirected with containerd's registry MIRROR mechanism
+# (/etc/containerd/certs.d/<host>/hosts.toml) rather than by rewriting image
+# names in manifests. Upstream YAML then applies unmodified, and nothing has to
+# be un-done if the cluster ever regains internet access.
+
+- name: Install containerd
+  ansible.builtin.apt:
+    name: containerd
+    state: present
+    update_cache: true
+    cache_valid_time: 3600
+  register: containerd_install
+  retries: 3
+  delay: 5
+  until: containerd_install is succeeded
+
+# containerd 1.x and 2.x name the CRI plugin differently, and the registry auth
+# block below has to use the right one. Detect rather than assume — this is
+# exactly the kind of drift that makes a single hardcoded bash script fail on
+# a fleet of mixed-vintage machines.
+- name: Determine containerd version
+  ansible.builtin.command:
+    cmd: containerd --version
+  register: containerd_version_raw
+  changed_when: false
+  check_mode: false
+
+- name: Set CRI plugin path for this containerd major version
+  ansible.builtin.set_fact:
+    containerd_major: "{{ (containerd_version_raw.stdout | regex_search('v?([0-9]+)\\.', '\\1') | first) | int }}"
+
+- name: Select the CRI plugin identifier
+  ansible.builtin.set_fact:
+    containerd_cri_plugin: >-
+      {{ 'io.containerd.cri.v1.images' if containerd_major | int >= 2
+         else 'io.containerd.grpc.v1.cri' }}
+
+# -----------------------------------------------------------------------------
+# config.toml
+#
+# Generated from `containerd config default` and then patched, rather than
+# templated wholesale. The defaults differ between containerd versions, and
+# regenerating keeps whatever this version considers correct while changing
+# only the three things we actually care about.
+# -----------------------------------------------------------------------------
+- name: Ensure containerd config directory exists
+  ansible.builtin.file:
+    path: /etc/containerd
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Generate containerd default configuration
+  ansible.builtin.command:
+    cmd: containerd config default
+  register: containerd_default_config
+  changed_when: false
+  check_mode: false
+
+# 1. cgroup driver must match kubelet's (systemd), or kubelet and the runtime
+#    disagree about resource accounting and pods fail in confusing ways.
+- name: Patch cgroup driver
+  ansible.builtin.set_fact:
+    _containerd_conf: >-
+      {{ containerd_default_config.stdout
+         | regex_replace('SystemdCgroup\s*=\s*false', 'SystemdCgroup = true') }}
+
+# 2. The pause image must come from the mirror too. It is pulled before any
+#    kubelet config applies, so if this one reference points at the internet the
+#    whole node stalls on an airgapped network.
+- name: Patch sandbox (pause) image
+  ansible.builtin.set_fact:
+    _containerd_conf: >-
+      {{ _containerd_conf
+         | regex_replace('sandbox_image\s*=\s*[\'"][^\'"]*[\'"]',
+                         'sandbox_image = "' ~ pause_image ~ '"') }}
+
+# 3. Enable the certs.d mirror directory. Both 1.x and 2.x emit an empty
+#    `config_path` in their defaults; the quote style differs between them.
+- name: Enable the registry certs.d directory
+  ansible.builtin.set_fact:
+    _containerd_conf: >-
+      {{ _containerd_conf
+         | regex_replace('config_path\s*=\s*(\'\'|"")',
+                         'config_path = "/etc/containerd/certs.d"') }}
+
+# Credentials cannot live in hosts.toml — containerd only reads registry auth
+# from config.toml. kubeadm pulls control-plane images before any Kubernetes
+# object exists, so an imagePullSecret is not an option for these.
+#
+# Appending fully-qualified TOML tables is valid regardless of what the
+# generated config above already contains, since each is a new deeper table.
+- name: Append Nexus registry credentials
+  vars:
+    # Deduplicated by HOST, not by mirror. Several mirrors normally share one
+    # Nexus host (each served under a different repository path), and emitting
+    # the same TOML table twice is a parse error that stops containerd from
+    # starting at all.
+    _auth_hosts: >-
+      {{ nexus.registry_mirrors | default([])
+         | map(attribute='endpoint')
+         | map('regex_replace', '^https?://', '')
+         | map('regex_replace', '/.*$', '')
+         | unique | list }}
+  ansible.builtin.set_fact:
+    _containerd_conf: |
+      {{ _containerd_conf }}
+
+      # --- added by Ansible: authenticated pull from the internal registry ---
+      {% for host in _auth_hosts %}
+      [plugins."{{ containerd_cri_plugin }}".registry.configs."{{ host }}".auth]
+        username = "{{ nexus.username }}"
+        password = "{{ nexus.password }}"
+      {% endfor %}
+  when:
+    - nexus.username | default('') | length > 0
+    - nexus.password | default('') | length > 0
+  no_log: true
+
+- name: Write containerd configuration
+  ansible.builtin.copy:
+    content: "{{ _containerd_conf }}"
+    dest: /etc/containerd/config.toml
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Restart containerd
+
+# -----------------------------------------------------------------------------
+# Registry mirrors
+# -----------------------------------------------------------------------------
+- name: Ensure certs.d directory exists
+  ansible.builtin.file:
+    path: /etc/containerd/certs.d
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Create per-registry mirror directories
+  ansible.builtin.file:
+    path: "/etc/containerd/certs.d/{{ item.upstream }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+  loop: "{{ nexus.registry_mirrors | default([]) }}"
+  loop_control:
+    label: "{{ item.upstream }}"
+
+- name: Write registry mirror configuration
+  ansible.builtin.template:
+    src: hosts.toml.j2
+    dest: "/etc/containerd/certs.d/{{ item.upstream }}/hosts.toml"
+    owner: root
+    group: root
+    mode: "0644"
+  loop: "{{ nexus.registry_mirrors | default([]) }}"
+  loop_control:
+    label: "{{ item.upstream }}"
+  notify: Restart containerd
+
+- name: Enable and start containerd
+  ansible.builtin.systemd:
+    name: containerd
+    enabled: true
+    state: started
+    daemon_reload: true
+
+# Config changes must land before kubeadm tries to pull anything.
+- name: Apply containerd changes now
+  ansible.builtin.meta: flush_handlers

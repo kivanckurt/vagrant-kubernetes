@@ -1,0 +1,25 @@
+## {{ ansible_managed }}
+## Redirect pulls for {{ item.upstream }} to the internal Nexus mirror.
+##
+## `server` names the registry this directory stands in for. In a strictly
+## airgapped network it is never contacted — it only tells containerd which
+## namespace these mirrors serve.
+server = "https://{{ item.upstream }}"
+
+[host."{{ item.endpoint }}"]
+  capabilities = [{% for c in item.capabilities | default(['pull', 'resolve']) %}"{{ c }}"{% if not loop.last %}, {% endif %}{% endfor %}]
+{% if item.override_path | default(false) %}
+  ## Required when Nexus serves the docker repo under a PATH
+  ## (https://nexus/repository/<repo>) rather than on its own port. Without it
+  ## containerd appends the image path to the repository path and every pull
+  ## 404s — the single most common Nexus-mirror misconfiguration.
+  override_path = true
+{% endif %}
+{% if item.skip_verify | default(false) %}
+  ## Set only if the mirror presents a certificate you cannot add to the trust
+  ## store. Prefer nexus.ca_cert_src over this.
+  skip_verify = true
+{% endif %}
+{% if item.ca | default('') | length > 0 %}
+  ca = "{{ item.ca }}"
+{% endif %}
