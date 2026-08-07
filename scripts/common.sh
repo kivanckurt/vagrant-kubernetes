@@ -1,16 +1,17 @@
 #!/usr/bin/env bash
-# Runs on every node: OS prep + containerd + kubeadm/kubelet/kubectl.
+# Node prep: OS settings + containerd + kubeadm/kubelet/kubectl.
+# Identical to the multi-node version except for the /etc/hosts entry — the
+# prerequisites are per-machine and do not depend on cluster size.
 set -euo pipefail
 export DEBIAN_FRONTEND=noninteractive
 
 NODE_IP=$1
 K8S_REPO_MINOR="v1.34"   # apt repo track; installs the latest 1.34.x
 
-# --- name resolution between nodes -------------------------------------------
-grep -q "192.168.57.11 master1" /etc/hosts || cat <<'EOF' >> /etc/hosts
-192.168.57.11 master1
-192.168.57.21 worker1
-EOF
+# --- name resolution ---------------------------------------------------------
+# Only one entry: there are no peers to resolve. kubelet still wants the node's
+# own name to resolve to its cluster address rather than to 127.0.1.1.
+grep -q "${NODE_IP} k8s" /etc/hosts || echo "${NODE_IP} k8s" >> /etc/hosts
 
 # --- swap off (kubelet requirement) ------------------------------------------
 swapoff -a
@@ -55,7 +56,8 @@ apt-get update -q
 apt-get install -yq kubelet kubeadm kubectl
 apt-mark hold kubelet kubeadm kubectl
 
-# Vagrant's first NIC is NAT and has 10.0.2.15 on EVERY VM — pin kubelet to
-# the host-only address so nodes get unique, routable IPs.
+# Vagrant's first NIC is NAT (10.0.2.15) and is not reachable from the host.
+# Pin kubelet to the host-only address so the node registers under an IP that
+# the API server certificate covers and that `kubectl` from the host can reach.
 echo "KUBELET_EXTRA_ARGS=--node-ip=${NODE_IP}" > /etc/default/kubelet
 systemctl enable kubelet

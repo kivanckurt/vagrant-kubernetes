@@ -1,33 +1,35 @@
-# 1 master + 1 worker kubeadm cluster, 2GB RAM each.
-# Node IPs:  192.168.57.0/24 (host-only)  |  Pod IPs: 192.168.56.0/24 (flannel)
-# `vagrant up` provisions machines in order; master1 initializes the cluster
-# and shares join commands with the others through the synced folder (.join/).
+# Single-node kubeadm cluster: one VM that is both control plane and worker.
+# Node IP: 192.168.57.11 (host-only)  |  Pod IPs: 192.168.56.0/24 (flannel)
 #
-# To grow the cluster later, add entries here (the pod network fits 4 nodes):
-#   { name: "master2", ip: "192.168.57.12", script: "master-join" },
-#   { name: "worker2", ip: "192.168.57.22", script: "worker-join" },
+# `vagrant up` does everything — there is no join step, because there is
+# nothing to join. The one thing that makes a single-node cluster work is
+# removing the control-plane taint so workloads can schedule on it; that
+# happens in scripts/single-node.sh.
+#
+# This layout does NOT grow. The whole pod /24 is assigned to the one node
+# (see node-cidr-mask-size in scripts/single-node.sh), and the pod CIDR is
+# fixed at `kubeadm init`. To run more than one node, use the multi-node
+# layout on `main` instead of adding to this.
 
-NODES = [
-  { name: "master1", ip: "192.168.57.11", script: "master-init" },
-  { name: "worker1", ip: "192.168.57.21", script: "worker-join" },
-]
+NODE = { name: "k8s", ip: "192.168.57.11" }
 
 Vagrant.configure("2") do |config|
   config.vm.box = "bento/ubuntu-22.04"
 
-  NODES.each do |n|
-    config.vm.define n[:name] do |node|
-      node.vm.hostname = n[:name]
-      node.vm.network "private_network", ip: n[:ip]
+  config.vm.define NODE[:name] do |node|
+    node.vm.hostname = NODE[:name]
+    node.vm.network "private_network", ip: NODE[:ip]
 
-      node.vm.provider "virtualbox" do |vb|
-        vb.name   = "k8s-#{n[:name]}"
-        vb.memory = 2048
-        vb.cpus   = 2   # kubeadm preflight requires 2 CPUs on control planes
-      end
-
-      node.vm.provision "shell", path: "scripts/common.sh",          args: [n[:ip]]
-      node.vm.provision "shell", path: "scripts/#{n[:script]}.sh",   args: [n[:ip]]
+    node.vm.provider "virtualbox" do |vb|
+      vb.name   = "k8s-#{NODE[:name]}"
+      # More RAM than the two-node layout gave each machine: this VM runs the
+      # full control plane (etcd, apiserver, controller-manager, scheduler)
+      # AND every workload, which on a multi-node cluster would be spread out.
+      vb.memory = 4096
+      vb.cpus   = 2   # kubeadm preflight requires 2 CPUs on a control plane
     end
+
+    node.vm.provision "shell", path: "scripts/common.sh",      args: [NODE[:ip]]
+    node.vm.provision "shell", path: "scripts/single-node.sh", args: [NODE[:ip]]
   end
 end
