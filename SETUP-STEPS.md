@@ -1,10 +1,11 @@
 # Setup steps — from scratch to the two-node cluster
 
-> **Note:** this is the build log of the original **two-node** cluster, kept as
-> written. On the single-node branch, sections 1–4 and 7 still describe what
-> happens; section 5 (the worker join) does not apply, and the `upload-certs`
-> failure in section 6 cannot occur, because nothing joins. See
-> [README.md](README.md) for the single-node layout.
+> **Note:** this is the build log of the original **two-node, flannel** cluster,
+> kept as written. On this branch, sections 1–4 and 7 still describe what
+> happens *except* for the CNI — step 4.4 is now a `cilium install` rather than
+> a patched flannel manifest. Section 5 (the worker join) does not apply, and
+> the `upload-certs` failure in section 6 cannot occur, because nothing joins.
+> See [README.md](README.md) for the single-node Cilium layout.
 
 What was done, in order, to go from an empty Windows machine to the working
 1 master + 1 worker kubeadm cluster (2026-08-03/04).

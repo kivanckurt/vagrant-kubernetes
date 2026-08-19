@@ -1,7 +1,8 @@
 # vagrant-lab — single-node kubeadm cluster
 
 One Ubuntu 22.04 VM (4 GB RAM / 2 vCPU) that is both control plane and worker.
-Plain kubeadm, flannel CNI, public registries. One command brings it up.
+Plain kubeadm, **Cilium** CNI (eBPF), public registries. One command brings
+it up.
 
 | node | IP            | role                          |
 |------|---------------|-------------------------------|
@@ -11,10 +12,57 @@ Plain kubeadm, flannel CNI, public registries. One command brings it up.
 254 pod IPs. Because pods own that subnet, the node IP lives on
 `192.168.57.0/24`; nodes and pods cannot share a subnet.
 
-For the multi-node version (1 master + 1 worker, with join tokens and room to
-grow), see the `main` branch. Its build log, including the one failure hit
+For the same layout with flannel instead, see the `claude/single-node-cluster`
+branch. For the multi-node version (1 master + 1 worker, with join tokens and
+room to grow), see the `main` branch. Its build log, including the one failure hit
 along the way, is in [SETUP-STEPS.md](SETUP-STEPS.md) and still applies to
 everything here except the join step.
+
+## Cilium instead of flannel
+
+Cilium replaces flannel wholesale — there is no flannel manifest, no `cni0` /
+`flannel.1`, no VXLAN daemon in userspace. `scripts/single-node.sh` downloads
+the Cilium CLI and runs `cilium install`, which is a Helm install underneath;
+every `--set` in that script is an ordinary Helm value from the Cilium chart.
+
+Four values are not defaults, and each is here for a reason:
+
+| value | why |
+|---|---|
+| `ipam.mode=kubernetes` | Cilium's default IPAM ignores kubeadm and hands out `10.0.0.0/8`. This makes it honour the `192.168.56.0/24` that `podSubnet` + `node-cidr-mask-size` allocated, so pod IPs stay where this README says. |
+| `operator.replicas=1` | The default is 2 replicas with pod anti-affinity, so on one node the second sits `Pending` forever. **This is the one value a single-node cluster genuinely must change.** |
+| `devices=<host-only NIC>` | Vagrant's first NIC is NAT (`10.0.2.15`) and unreachable from the host. Pins the eBPF datapath and NodePort to the host-only interface — the same trap flannel needed `--iface` for. |
+| `routingMode=tunnel`, `tunnelProtocol=vxlan` | Explicitly the same overlay flannel used, so nothing depends on host routing. |
+
+`k8sServiceHost` / `k8sServicePort` are also set, pointing the agents straight
+at the API server rather than through a Service VIP. It costs nothing here and
+is what makes the kube-proxy-free mode below possible.
+
+### Optional: drop kube-proxy
+
+Cilium can do service load-balancing in eBPF and replace kube-proxy entirely.
+Set it in the `Vagrantfile`:
+
+```ruby
+KUBE_PROXY_REPLACEMENT = true
+```
+
+This is an **init-time** decision — kube-proxy is installed by `kubeadm init`,
+and the only way not to have it is `--skip-phases=addon/kube-proxy`. So it must
+be chosen before the first `vagrant up`; flipping it later needs
+`vagrant destroy -f && vagrant up`. The script checks and fails with that
+message rather than producing a half-migrated cluster.
+
+### Swapping CNI on a cluster that is already up
+
+You can't, usefully. A running cluster keeps the old CNI's interfaces and
+`/etc/cni/net.d` entries, and pods keep their old IPs until they are recreated.
+`scripts/single-node.sh` refuses to install Cilium on a node where flannel is
+present and tells you to rebuild:
+
+```
+vagrant destroy -f && vagrant up
+```
 
 ## What makes a single node different
 
@@ -52,6 +100,14 @@ vagrant ssh k8s -c "kubectl get pods -A"
 ```
 
 The node should report `Ready` with roles `control-plane,worker`.
+
+Cilium's own status and a full datapath test (the connectivity test creates
+its own namespace and takes several minutes — it is thorough, not quick):
+
+```
+vagrant ssh k8s -c "cilium status --wait"
+vagrant ssh k8s -c "cilium connectivity test"
+```
 
 kubectl from the host:
 
@@ -97,19 +153,24 @@ Then delete `.artifacts/` — it holds a cluster-admin kubeconfig.
   API server. That is the point of this layout, not an oversight — but do not
   grow it to *two* control planes, which is strictly worse: a 2-member etcd
   needs both members for quorum.
-- **Why `--node-ip` and `--iface`**: Vagrant's first NIC is NAT (`10.0.2.15`)
+- **Why `--node-ip` and `devices`**: Vagrant's first NIC is NAT (`10.0.2.15`)
   and unreachable from the host. kubelet is pinned to the host-only address
-  (`/etc/default/kubelet`) and flannel to the host-only interface, so the node
+  (`/etc/default/kubelet`) and Cilium to the host-only interface, so the node
   registers under an address the API server certificate covers and the host can
-  reach.
+  reach. Cilium's VXLAN endpoint needs no separate setting — it follows the
+  node's `InternalIP`, which `--node-ip` already fixed.
+- **Hubble is off.** `cilium install --set hubble.relay.enabled=true --set
+  hubble.ui.enabled=true` turns on flow visibility and the UI if you want it;
+  it is left out here to keep the default build lean.
 - Kubernetes comes from the `pkgs.k8s.io` v1.34 apt repo; containerd is the
-  Ubuntu distro package. Flannel is `latest` — pin the URL in
-  `scripts/single-node.sh` if you need reproducibility.
+  Ubuntu distro package. Cilium and its CLI track whatever upstream currently
+  calls stable — set `CILIUM_VERSION` / `CILIUM_CLI_VERSION` in
+  `scripts/single-node.sh` if you need a reproducible build.
 
 ## Layout
 
 ```
 Vagrantfile              one VM, 4 GB / 2 vCPU
 scripts/common.sh        node prep: swap, modules, sysctl, containerd, kube pkgs
-scripts/single-node.sh   kubeadm init + flannel + remove the control-plane taint
+scripts/single-node.sh   kubeadm init + Cilium + remove the control-plane taint
 ```
